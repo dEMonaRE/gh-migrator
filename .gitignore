@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build output
+dist/
+**/dist/
+cdk/cdk.out/
+cdk-outputs.json
+
+# CDK asset staging
+**/.cdk.staging/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Env / secrets
+.env
+.env.local
+.env.*.local
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+
+# Test artifacts
+coverage/
+*.lcov
+target/
+
+# TypeScript build info
+*.tsbuildinfo

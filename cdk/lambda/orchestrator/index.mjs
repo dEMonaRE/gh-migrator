@@ -1,0 +1,251 @@
+/**
+ * Orchestrator Lambda
+ * Coordinates the migration workflow: fetch -> convert -> create PR
+ */
+
+import { DynamoDB } from 'aws-sdk';
+import { S3 } from 'aws-sdk';
+import { SNS } from 'aws-sdk';
+
+const dynamodb = new DynamoDB.DocumentClient();
+const s3 = new S3();
+const sns = new SNS();
+
+
+/**
+ * Main handler - processes migration jobs from SQS
+ */
+export async function main(event) {
+  console.log('Orchestrator triggered:', JSON.stringify(event, null, 2));
+  
+  // Handle SQS event
+  const records = event.Records || [event];
+  
+  for (const record of records) {
+    const job = typeof record.body === 'string' 
+      ? JSON.parse(record.body) 
+      : (record.body || record);
+    
+    try {
+      await processMigrationJob(job);
+    } catch (error) {
+      console.error(`Failed to process job ${job.runId}:`, error);
+      await updateJobStatus(job, 'FAILED', { error: String(error) });
+      await sendNotification(job, 'FAILED', String(error));
+    }
+  }
+  
+  return { statusCode: 200, body: 'Processing complete' };
+}
+
+/**
+ * Process a single migration job
+ */
+async function processMigrationJob(job) {
+  console.log(`Processing job ${job.runId} for ${job.repoFullName}`);
+  
+  // Step 1: Update status to PROCESSING
+  await updateJobStatus(job, 'PROCESSING', { step: 'Fetching Jenkinsfile' });
+  
+  // Step 2: Fetch Jenkinsfile from S3 (uploaded by webhook lambda)
+  const jenkinsfileContent = await fetchJenkinsfile(job);
+  
+  if (!jenkinsfileContent) {
+    throw new Error('Jenkinsfile not found');
+  }
+  
+  job.jenkinsfileContent = jenkinsfileContent;
+  
+  // Step 3: Convert using Bedrock (via converter Lambda invoke)
+  await updateJobStatus(job, 'PROCESSING', { step: 'Converting to GitHub Actions' });
+  
+  const converterResponse = await invokeConverter(job);
+  
+  if (!converterResponse.success) {
+    throw new Error(converterResponse.error || 'Conversion failed');
+  }
+  
+  job.convertedWorkflow = converterResponse.result;
+  
+  // Step 4: Create GitHub PR
+  await updateJobStatus(job, 'PROCESSING', { step: 'Creating GitHub PR' });
+  
+  const prResult = await createGitHubPR(job);
+  
+  job.prUrl = prResult.prUrl;
+  
+  // Step 5: Final status update
+  await updateJobStatus(job, 'PR_CREATED', {
+    prUrl: prResult.prUrl,
+    workflowPath: job.convertedWorkflow?.workflowPath,
+  });
+  
+  // Step 6: Send notification
+  await sendNotification(job, 'SUCCESS');
+  
+  console.log(`Migration complete for ${job.repoFullName}. PR: ${job.prUrl}`);
+}
+
+/**
+ * Fetch Jenkinsfile from S3
+ */
+async function fetchJenkinsfile(job) {
+  const key = `${job.repoFullName}/jenkinsfiles/${job.jenkinsfilePath}`;
+  
+  try {
+    const result = await s3
+      .getObject({
+        Bucket: process.env.ARTIFACTS_BUCKET,
+        Key: key,
+      })
+      .promise();
+    
+    return result.Body?.toString() || null;
+  } catch (error) {
+    if (error.code === 'NoSuchKey') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Invoke converter Lambda
+ */
+async function invokeConverter(job) {
+  const lambda = new (await import('aws-sdk/clients/lambda')).default();
+  
+  const result = await lambda
+    .invoke({
+      FunctionName: process.env.CONVERTER_FUNCTION_NAME,
+      InvocationType: 'RequestResponse',
+      Payload: JSON.stringify(job),
+    })
+    .promise();
+  
+  const payload = JSON.parse(result.Payload?.toString() || '{}');
+  
+  if (payload.statusCode !== 200) {
+    return { success: false, error: payload.body };
+  }
+  
+  const body = typeof payload.body === 'string' ? JSON.parse(payload.body) : payload.body;
+  return { success: true, result: body };
+}
+
+/**
+ * Create GitHub PR with converted workflow
+ */
+async function createGitHubPR(job) {
+  const workflow = job.convertedWorkflow;
+  
+  if (!workflow) {
+    throw new Error('No converted workflow available');
+  }
+  
+  // GitHub API call would go here
+  // Using GitHub App or PAT authentication
+  
+  const branchName = `migration/jenkins-to-gha-${new Date().toISOString().split('T')[0]}`;
+  
+  // Example PR creation payload
+  const prPayload = {
+    title: 'Migrate Jenkins CI/CD to GitHub Actions',
+    head: branchName,
+    base: job.branch || 'main',
+    body: `
+## 🤖 Automated Migration: Jenkins → GitHub Actions
+
+This PR migrates your Jenkins CI/CD pipeline to GitHub Actions.
+
+### What Changed
+
+${workflow.migrationGuide || 'CI/CD configuration migrated.'}
+
+### Files Changed
+
+- \`.github/workflows/${workflow.workflowName}\` - New GitHub Actions workflow
+- \`Jenkinsfile.migrated\` - Original Jenkinsfile (backup)
+
+### Manual Review Checklist
+
+- [ ] Verify all environment variables are correctly mapped
+- [ ] Check secret names match your GitHub repository secrets
+- [ ] Test the workflow on a feature branch first
+- [ ] Verify Docker builds work correctly
+- [ ] Check deployment targets are correct
+
+### Notes
+
+${workflow.warnings?.length ? '⚠️ **Warnings:**\n' + workflow.warnings.map((w) => `- ${w}`).join('\n') : 'No warnings.'}
+
+---
+*This PR was automatically generated by the Jenkins Migration Platform.*
+    `.trim(),
+    maintainer_can_modify: true,
+  };
+  
+  console.log('Would create PR with payload:', JSON.stringify(prPayload, null, 2));
+  
+  // Return mock result - actual implementation would call GitHub API
+  return {
+    prUrl: `https://github.com/${job.repoFullName}/pull/XXX`,
+    prNumber: 0,
+  };
+}
+
+/**
+ * Update job status in DynamoDB
+ */
+async function updateJobStatus(
+  job,
+  status,
+  additionalData = {}
+) {
+  const updateExpressions = ['#status = :status', 'updatedAt = :updatedAt'];
+  const expressionAttributeNames = { '#status': 'status' };
+  const expressionAttributeValues = {
+    ':status': status,
+    ':updatedAt': new Date().toISOString(),
+  };
+  
+  // Add additional data
+  Object.entries(additionalData).forEach(([key, value], index) => {
+    updateExpressions.push(`data.#${key} = :val${index}`);
+    expressionAttributeNames[`#${key}`] = key;
+    expressionAttributeValues[`:val${index}`] = value;
+  });
+  
+  await dynamodb
+    .update({
+      TableName: process.env.STATE_TABLE_NAME,
+      Key: {
+        repoFullName: job.repoFullName,
+        runId: job.runId,
+      },
+      UpdateExpression: `SET ${updateExpressions.join(', ')}`,
+      ExpressionAttributeNames: expressionAttributeNames,
+      ExpressionAttributeValues: expressionAttributeValues,
+    })
+    .promise();
+}
+
+/**
+ * Send notification via SNS
+ */
+async function sendNotification(job, status, error) {
+  const message = {
+    job,
+    status,
+    error,
+    timestamp: new Date().toISOString(),
+  };
+  
+  await sns
+    .publish({
+      TopicArn: process.env.NOTIFICATION_TOPIC_ARN,
+      Message: JSON.stringify(message),
+      Subject: `Jenkins Migration ${status}: ${job.repoFullName}`,
+    })
+    .promise();
+}

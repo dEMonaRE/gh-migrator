@@ -1,0 +1,174 @@
+// =============================================================================
+// Jenkinsfile.java-localstack
+// Demonstrates: Java 21 + Maven + LocalStack (S3/SQS/SNS) + unit/integration tests
+// Target: migrated by jenkins-migrator into .github/workflows/migrated-java-ci.yml
+// =============================================================================
+pipeline {
+    agent any
+
+    tools {
+        maven 'Maven-3.9'
+        jdk   'JDK-21'
+    }
+
+    environment {
+        AWS_REGION          = 'eu-central-1'
+        LOCALSTACK_HOST     = 'localstack'
+        LOCALSTACK_PORT     = '4566'
+        AWS_ENDPOINT_URL    = "http://${LOCALSTACK_HOST}:${LOCALSTACK_PORT}"
+        S3_ARTIFACT_BUCKET  = 'myapp-artifacts'
+        SQS_MIGRATION_QUEUE = 'migration-jobs'
+        SNS_NOTIFICATIONS   = 'migration-notifications'
+        DEPLOY_ENV          = 'staging'
+        DOCKER_IMAGE        = 'myapp/java-service'
+    }
+
+    parameters {
+        choice(name: 'DEPLOY_ENV', choices: ['dev', 'staging', 'prod'], description: 'Deployment environment')
+        booleanParam(name: 'RUN_INTEGRATION_TESTS', defaultValue: true, description: 'Run LocalStack-backed integration tests')
+        string(name: 'VERSION', defaultValue: '', description: 'Version tag (default = git short SHA)')
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        ansiColor('xterm')
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
+                    env.VERSION    = params.VERSION?.trim() ? params.VERSION : env.GIT_COMMIT
+                }
+            }
+        }
+
+        stage('Build') {
+            steps {
+                echo "Building Java 21 service (version=${env.VERSION})..."
+                sh '''
+                    java -version
+                    mvn -version
+                    mvn -B -DskipTests \
+                        -Dmaven.javadoc.skip=true \
+                        clean package
+                '''
+            }
+            post {
+                success {
+                    archiveArtifacts artifacts: 'target/*.jar', fingerprint: true
+                }
+            }
+        }
+
+        stage('Unit Test') {
+            steps {
+                echo 'Running unit tests (no AWS dependencies)...'
+                sh 'mvn -B test -Dtest="**/*Test" -DfailIfNoTests=false'
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: 'target/surefire-reports/*.xml'
+                }
+            }
+        }
+
+        stage('Start LocalStack') {
+            when {
+                expression { params.RUN_INTEGRATION_TESTS == true }
+            }
+            steps {
+                echo 'Booting LocalStack with S3, SQS, SNS...'
+                sh '''
+                    docker rm -f localstack 2>/dev/null || true
+                    docker run -d --name localstack \
+                        -p 4566:4566 \
+                        -e SERVICES=s3,sqs,sns \
+                        -e DEFAULT_REGION=${AWS_REGION} \
+                        localstack/localstack:3
+                    aws --version
+                    aws --endpoint-url=${AWS_ENDPOINT_URL} --region=${AWS_REGION} s3 mb s3://${S3_ARTIFACT_BUCKET}
+                    aws --endpoint-url=${AWS_ENDPOINT_URL} --region=${AWS_REGION} sqs create-queue --queue-name ${SQS_MIGRATION_QUEUE}
+                    aws --endpoint-url=${AWS_ENDPOINT_URL} --region=${AWS_REGION} sns create-topic --name ${SNS_NOTIFICATIONS}
+                '''
+            }
+        }
+
+        stage('Integration Test') {
+            when {
+                expression { params.RUN_INTEGRATION_TESTS == true }
+            }
+            steps {
+                echo 'Running integration tests against LocalStack...'
+                sh '''
+                    mvn -B verify \
+                        -Dtest='**/*IT' \
+                        -DfailIfNoTests=false \
+                        -DAWS_ENDPOINT_URL=${AWS_ENDPOINT_URL} \
+                        -DAWS_REGION=${AWS_REGION}
+                '''
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: 'target/failsafe-reports/*.xml'
+                }
+            }
+        }
+
+        stage('Build & Push Docker Image') {
+            steps {
+                echo "Building Docker image ${DOCKER_IMAGE}:${VERSION}..."
+                sh """
+                    docker build \
+                        --build-arg JAR_FILE=target/*.jar \
+                        -t ${DOCKER_IMAGE}:${VERSION} \
+                        -t ${DOCKER_IMAGE}:latest .
+                    docker push ${DOCKER_IMAGE}:${VERSION}
+                    docker push ${DOCKER_IMAGE}:latest
+                """
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                echo "Deploying version ${VERSION} to ${DEPLOY_ENV} via LocalStack ECS shim..."
+                sh """
+                    aws --endpoint-url=${AWS_ENDPOINT_URL} ecs update-service \
+                        --cluster java-service-cluster \
+                        --service java-service-${DEPLOY_ENV} \
+                        --force-new-deployment \
+                        --region ${AWS_REGION}
+                """
+            }
+        }
+
+        stage('Notify') {
+            steps {
+                echo 'Publishing deployment notification to SNS...'
+                sh """
+                    aws --endpoint-url=${AWS_ENDPOINT_URL} sns publish \
+                        --topic-arn arn:aws:sns:${AWS_REGION}:000000000000:${SNS_NOTIFICATIONS} \
+                        --subject "Deploy ${VERSION} -> ${DEPLOY_ENV}" \
+                        --message "Java service ${VERSION} deployed to ${DEPLOY_ENV} (build #${BUILD_NUMBER})"
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Pipeline completed successfully.'
+        }
+        failure {
+            echo 'Pipeline failed.'
+        }
+        always {
+            sh 'docker rm -f localstack 2>/dev/null || true'
+            cleanWs()
+        }
+    }
+}

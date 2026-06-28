@@ -1,0 +1,8 @@
+{
+  "name": "jenkins-migrator-converter",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "aws-lambda": "^1.0.7"
+  }
+}

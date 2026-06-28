@@ -1,0 +1,44 @@
+def testMatrix = [
+    [browser: 'chrome', viewport: '1920x1080'],
+    [browser: 'firefox', viewport: '1366x768'],
+    [browser: 'safari', viewport: '1280x720']
+]
+
+pipeline {
+    agent any
+    
+    stages {
+        stage('Build & Test') {
+            matrix {
+                axes {
+                    axis {
+                        name 'BROWSER'
+                        values 'chrome', 'firefox', 'safari'
+                    }
+                    axis {
+                        name 'VIEWPORT'
+                        values '1920x1080', '1366x768', '1280x720'
+                    }
+                }
+                excludes {
+                    exclude {
+                        name 'BROWSER'
+                        value 'safari'
+                    }
+                    exclude {
+                        name 'VIEWPORT'
+                        value '1280x720'
+                    }
+                }
+                stages {
+                    stage('Test') {
+                        steps {
+                            echo "Testing ${BROWSER} at ${VIEWPORT}"
+                            sh 'npm run e2e'
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

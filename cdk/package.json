@@ -1,0 +1,24 @@
+{
+  "name": "jenkins-to-gha-migrator",
+  "version": "1.0.0",
+  "description": "AWS CDK v2 based Jenkins to GitHub Actions migration platform",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc -w",
+    "cdk": "cdk",
+    "deploy": "npm run build && cdk deploy",
+    "destroy": "cdk destroy",
+    "lint": "eslint . --ext .ts"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.100.0",
+    "constructs": "^10.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "aws-cdk": "^2.100.0",
+    "typescript": "^5.3.0",
+    "ts-node": "^10.9.0"
+  }
+}

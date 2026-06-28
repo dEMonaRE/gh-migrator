@@ -1,0 +1,153 @@
+pipeline {
+    agent any
+    
+    environment {
+        DOCKER_REGISTRY = 'registry.example.com'
+        DOCKER_IMAGE = 'myapp'
+        DEPLOY_ENV = 'staging'
+        AWS_REGION = 'eu-central-1'
+        ARTIFACT_BUCKET = 'myapp-artifacts'
+    }
+    
+    parameters {
+        choice(name: 'DEPLOY_ENV', choices: ['dev', 'staging', 'prod'], description: 'Deployment environment')
+        booleanParam(name: 'RUN_TESTS', defaultValue: true, description: 'Run tests before deployment')
+        string(name: 'VERSION', defaultValue: '', description: 'Version tag (optional)')
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                echo "Checking out code..."
+                checkout scm
+                script {
+                    env.GIT_COMMIT = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
+                    env.BUILD_NUMBER = env.BUILD_NUMBER
+                    env.VERSION = params.VERSION ?: env.GIT_COMMIT
+                }
+            }
+        }
+        
+        stage('Build') {
+            steps {
+                echo "Building application..."
+                sh '''
+                    npm ci
+                    npm run build
+                '''
+            }
+        }
+        
+        stage('Test') {
+            when {
+                expression { params.RUN_TESTS == true }
+            }
+            steps {
+                echo "Running tests..."
+                parallel(
+                    "Unit Tests": {
+                        sh 'npm run test:unit'
+                    },
+                    "Integration Tests": {
+                        sh 'npm run test:integration'
+                    },
+                    "E2E Tests": {
+                        sh 'npm run test:e2e'
+                    }
+                )
+            }
+            post {
+                always {
+                    junit '**/test-results/**/*.xml'
+                    publishHTML([
+                        reportDir: 'coverage',
+                        reportFiles: 'index.html',
+                        reportName: 'Coverage Report'
+                    ])
+                }
+            }
+        }
+        
+        stage('Security Scan') {
+            steps {
+                echo "Running security scans..."
+                sh '''
+                    npm audit --audit-level=moderate
+                    docker run --rm -v $(pwd):/app snyk/snyk:docker snyk test --docker myapp:latest
+                '''
+            }
+        }
+        
+        stage('Build Docker Image') {
+            steps {
+                echo "Building Docker image..."
+                sh """
+                    docker build -t ${DOCKER_REGISTRY}/${DOCKER_IMAGE}:${VERSION} .
+                    docker build -t ${DOCKER_REGISTRY}/${DOCKER_IMAGE}:latest .
+                    docker push ${DOCKER_REGISTRY}/${DOCKER_IMAGE}:${VERSION}
+                    docker push ${DOCKER_REGISTRY}/${DOCKER_IMAGE}:latest
+                """
+            }
+        }
+        
+        stage('Deploy to ${DEPLOY_ENV}') {
+            when {
+                expression { DEPLOY_ENV != 'prod' }
+            }
+            steps {
+                echo "Deploying to ${DEPLOY_ENV}..."
+                sh """
+                    aws ecs update-service \
+                        --cluster ${DOCKER_IMAGE}-cluster \
+                        --service ${DOCKER_IMAGE}-${DEPLOY_ENV} \
+                        --force-new-deployment \
+                        --region ${AWS_REGION}
+                """
+            }
+        }
+        
+        stage('Deploy to Production') {
+            when {
+                expression { DEPLOY_ENV == 'prod' }
+            }
+            steps {
+                echo "Deploying to Production..."
+                input message: 'Approve production deployment?', ok: 'Deploy'
+                sh """
+                    aws ecs update-service \
+                        --cluster ${DOCKER_IMAGE}-cluster-prod \
+                        --service ${DOCKER_IMAGE}-prod \
+                        --force-new-deployment \
+                        --region ${AWS_REGION}
+                """
+            }
+        }
+        
+        stage('Notify') {
+            steps {
+                echo "Sending notifications..."
+                slackSend(
+                    color: 'good',
+                    message: "Build ${BUILD_NUMBER} deployed to ${DEPLOY_ENV}: ${env.VERSION}"
+                )
+            }
+        }
+    }
+    
+    post {
+        success {
+            echo "Pipeline completed successfully!"
+            archiveArtifacts artifacts: 'build/**/*', fingerprint: true
+        }
+        failure {
+            echo "Pipeline failed!"
+            slackSend(
+                color: 'danger',
+                message: "Build ${BUILD_NUMBER} FAILED in ${DEPLOY_ENV}"
+            )
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
